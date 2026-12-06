@@ -18,16 +18,22 @@ program writes a solution in the half-turn metric to
   edge-permutation / slice-permutation coordinates, pruned by
   (corner × slice-perm) and (edge × slice-perm) tables, plus a
   corner-permutation table that bounds the total length during phase 1.
-- **Optimisation:** the search runs under a shrinking total-length bound,
-  over six decompositions of the same cube — three choices of the
-  privileged U/D axis (the cube conjugated by a whole-cube rotation), each
-  on the cube and on its inverse — under a fixed node budget.
+- **Optimisation:** over six decompositions of the same cube — three
+  choices of the privileged U/D axis (the cube conjugated by a whole-cube
+  rotation), each on the cube and on its inverse — an anytime enumeration
+  completes every phase-1 prefix with an optimal phase-2 finish and keeps
+  the shortest total found, under a fixed per-cube node budget. A greedy
+  two-phase solve seeds each decomposition; the enumeration's pruning
+  bound tightens after every improvement, so one pass covers every total
+  length below the incumbent.
 
 Everything is deterministic: the budget counts search nodes, never wall
 time, so two runs on the same set write byte-identical solutions.
 
-On the kit's practice set this scores ≈ 697,000 of 1,000,000, against the
-house two-phase baseline's ≈ 585,000.
+On the kit's practice set this scores ≈ 706,000 of 1,000,000, against the
+house two-phase baseline's ≈ 585,000; on three independently generated
+sets in the same format it scores ≈ 704,000–741,000 (the previous version
+scored ≈ 676,000–712,000 on those sets).
 
 ## Layout
 

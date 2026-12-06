@@ -7,9 +7,11 @@
 // <U, D, R2, L2, F2, B2> (orientations solved, slice edges in the slice) with an
 // IDA* search over the twist/flip/slice coordinates; phase 2 solves inside the
 // subgroup over corner-permutation / edge-permutation / slice-permutation
-// coordinates. The search is then repeated with a shrinking total-length bound
-// (and on the inverse cube) under a fixed node budget, so the program is fully
-// deterministic: two runs on the same set write the same bytes.
+// coordinates. Each decomposition (three U/D axes, on the cube and on its
+// inverse) is then optimised by an anytime enumeration that completes every
+// phase-1 prefix with phase 2 and keeps the shortest total, under a fixed
+// per-cube node budget, so the program is fully deterministic: two runs on
+// the same set write the same bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -382,8 +384,75 @@ function greedySolve(cube) {
   return [...path1, ...path2];
 }
 
-const NODE_BUDGET_PER_CUBE = 15000000;
-const TRY_NODE_CAP = 3000000;
+// Anytime optimisation DFS: enumerate phase-1 prefixes of exact length d1;
+// at each subgroup state, complete with phase 2 whenever the completion can
+// strictly beat the target (state.target — this decomposition's incumbent
+// best, tightened after every improvement found). The corner-permutation
+// bound is checked against the target, so every improvement found shrinks
+// the tree for the rest of the enumeration, and one pass covers every total
+// bound below the incumbent at once (no per-bound restarts). Budget
+// exhaustion aborts via BUDGET_OUT; the incumbent survives in `state`.
+function dfsOpt(tw, fl, sl, cpC, g, d1, state, prevFace, path) {
+  const h1 = Math.max(pruneTwistSlice[tw * 495 + sl], pruneFlipSlice[fl * 495 + sl]);
+  if (g + h1 > d1 || g + pruneCP[cpC] >= state.target) return;
+  if (tw === 0 && fl === 0 && sl === GOAL_SLICE) {
+    if (g === d1) {
+      const epBase = g * 12;
+      const epArr = epStack.subarray(epBase, epBase + 12);
+      const ep8 = permCoord(epArr.slice(0, 8), 8);
+      const sp = permCoord([epArr[8] - 8, epArr[9] - 8, epArr[10] - 8, epArr[11] - 8], 4);
+      const h2 = Math.max(pruneCPSP[cpC * 24 + sp], pruneEPSP[ep8 * 24 + sp]);
+      if (g + h2 < state.target) {
+        const path2 = [];
+        if (dfs2(cpC, ep8, sp, state.target - 1 - g, prevFace, path2)) {
+          state.best = [...path, ...path2];
+          state.bestLen = state.best.length;
+          state.target = state.bestLen;
+        }
+      }
+      return;
+    }
+    // Passing through the subgroup before d1: keep expanding; this prefix's
+    // completion is covered by the d1 == g iteration.
+  } else if (g === d1) return;
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0;
+    if (face === prevFace || face + 3 === prevFace) continue;
+    spend();
+    applyToStack(g, m);
+    path.push(m);
+    dfsOpt(twistMove[tw * 18 + m], flipMove[fl * 18 + m], sliceMove[sl * 18 + m], cpMove[cpC * 18 + m], g + 1, d1, state, face, path);
+    path.pop();
+  }
+}
+
+// Improve one decomposition's greedy solution under a fixed node budget:
+// an anytime ladder that starts from the greedy length as its target and
+// tightens the target after every improvement it finds. (targetLen may
+// lower the starting target; solveCube does not use that — the ladder from
+// the decomposition's own incumbent proved the most node-efficient.)
+// Returns the best move list found (in this decomposition's frame).
+function optimizeVariant(cube, greedyMoves, nodeLimit, targetLen = greedyMoves.length) {
+  const state = { best: greedyMoves, bestLen: greedyMoves.length, target: Math.min(targetLen, greedyMoves.length) };
+  if (state.bestLen <= LENGTH_FLOOR || state.target <= LENGTH_FLOOR) return state.best;
+  budget.left = nodeLimit;
+  const tw = twistCoord(cube.co), fl = flipCoord(cube.eo), sl = sliceCoord(cube.ep);
+  const cpC = permCoord(cube.cp, 8);
+  const h1root = Math.max(pruneTwistSlice[tw * 495 + sl], pruneFlipSlice[fl * 495 + sl]);
+  try {
+    for (let d1 = h1root; d1 < state.target; d1++) {
+      epStack.set(cube.ep, 0);
+      dfsOpt(tw, fl, sl, cpC, 0, d1, state, -1, []);
+      if (state.target <= LENGTH_FLOOR) break;
+    }
+  } catch (e) {
+    if (e !== BUDGET_OUT) throw e;
+  }
+  return state.best;
+}
+
+const NODE_BUDGET_PER_CUBE = 44000000;
+const VARIANT_SHARES = [0.26, 0.21, 0.17, 0.14, 0.11, 0.11];
 const LENGTH_FLOOR = 14; // the best-paid length: at or under par (14..16) scores the maximum
 
 function solveCube(cube) {
@@ -399,29 +468,32 @@ function solveCube(cube) {
   for (const v of variants) {
     const g = greedySolve(v.cube);
     if (g) {
-      v.greedyLength = mapMovesBack(g, v.axis, v.inv).length;
-      if (!best || v.greedyLength < best.length) best = mapMovesBack(g, v.axis, v.inv);
-    } else v.greedyLength = 99;
+      v.greedyMoves = g;
+      v.greedyLength = g.length;
+      const mapped = mapMovesBack(g, v.axis, v.inv);
+      if (!best || mapped.length < best.length) best = mapped;
+    } else { v.greedyMoves = null; v.greedyLength = 99; }
   }
   if (!best) return [];
-  // Try the decompositions that started shortest first: their optima tend
-  // to be the lowest too.
+  // Optimise the decompositions that started shortest first: their optima
+  // tend to be the lowest too. Each decomposition runs the anytime ladder
+  // against its own incumbent under a fixed share of the per-cube node
+  // budget; unused budget from a decomposition that exhausts its tree
+  // rolls forward, and the last decomposition gets whatever is left.
   variants.sort((a, b) => a.greedyLength - b.greedyLength);
-  // Improvement loop: shrink the total bound, trying every decomposition
-  // per bound under a fixed node budget (deterministic across runs).
   let nodesLeft = NODE_BUDGET_PER_CUBE;
-  while (best.length > LENGTH_FLOOR && nodesLeft > 0) {
-    const T = best.length - 1;
-    let found = null;
-    for (const v of variants) {
-      if (nodesLeft <= 0) break;
-      const cap = Math.min(TRY_NODE_CAP, nodesLeft);
-      const r = searchTotal(v.cube, T, cap);
-      nodesLeft -= cap - Math.max(0, budget.left);
-      if (r) { found = mapMovesBack(r, v.axis, v.inv); break; }
+  for (let i = 0; i < variants.length; i++) {
+    if (best.length <= LENGTH_FLOOR || nodesLeft <= 0) break;
+    const v = variants[i];
+    if (!v.greedyMoves) continue;
+    const slice = i === variants.length - 1
+      ? nodesLeft
+      : Math.min(nodesLeft, Math.ceil(NODE_BUDGET_PER_CUBE * VARIANT_SHARES[i]));
+    const improved = optimizeVariant(v.cube, v.greedyMoves, slice);
+    nodesLeft -= slice - Math.max(0, budget.left);
+    if (improved && improved.length < best.length) {
+      best = mapMovesBack(improved, v.axis, v.inv);
     }
-    if (!found) break;
-    best = found;
   }
   return best;
 }
@@ -438,4 +510,4 @@ function invertSolution(moves) {
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
 
-export { solveCube, fromFacelets, inverseCube, mul, MOVE, IDENTITY, twistCoord, flipCoord, sliceCoord, permCoord, moveName, searchTotal, greedySolve, budget, twistMove, flipMove, sliceMove, cpMove, ep8Move, spMove, pruneTwistSlice, pruneFlipSlice, pruneCPSP, pruneEPSP, pruneCP, GOAL_SLICE, variantCube, mapMovesBack, AXES, toFacelets };
+export { solveCube, fromFacelets, inverseCube, mul, MOVE, IDENTITY, twistCoord, flipCoord, sliceCoord, permCoord, moveName, searchTotal, greedySolve, optimizeVariant, budget, twistMove, flipMove, sliceMove, cpMove, ep8Move, spMove, pruneTwistSlice, pruneFlipSlice, pruneCPSP, pruneEPSP, pruneCP, GOAL_SLICE, variantCube, mapMovesBack, AXES, toFacelets };
